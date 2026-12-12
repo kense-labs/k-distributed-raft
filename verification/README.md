@@ -1,19 +1,19 @@
 # 有限域契约验证
 
-- 实现提交 `f9be300b90fe2de8c9b097313f5190f7d28be8fb`，工具 `k v0.4.1-65-gaa152f5 (runtime ad0b647c1a57)`
-- [端到端程序](../tests/e2e.k) 通过。验证范围为纯 K 固定 3 至 7 成员的 Raft 复制日志状态机，逻辑时钟、持久化投票、单条复制、冲突回退、当前任期多数提交、按序应用与 CRC 文件恢复。每副本单写者，最多 64 条、每条 256 字节。要求可信消息和独立私有路径。未覆盖自动调度、网络传输、日志压实、成员变更、磁盘断电、完整 etcd 或活性。
-- [独立判据及枚举](model.k) 生成 644 个观察值，期望为真的有 172 个，为假的有 472 个。
-- 输入边界为248 项成员确认组合检查 3 至 7 人各自多数、旧任期与重复确认，288 项跟随者检查三种提交位置、三个任期、四种对端提交位置与八种请求，108 项投票检查三名候选者、三个任期、三种日志位置与四种已有票。另有三副本端到端与 protocol/Agreement.tla 的两组有限交错。未证明任意历史或源码对抽象模型的精化。
-- 契约文件 SHA-256 为 `a50dc88a239409b2aa538a751c22853d70b65ad17613a87ed0a6ff70aa7b36a7`。
+- 实现提交 `03443e16c782a55f3f8649ad69e0dabc1b3031f8`，工具 `k v0.4.1-65-gaa152f5 (runtime ad0b647c1a57)`
+- [端到端程序](../tests/e2e.k) 通过。验证范围为纯 K 固定 3 至 7 成员的 Raft 复制日志状态机，逻辑时钟、持久化投票、单条复制、冲突回退、当前任期多数提交、按序应用与 CRC 文件恢复。每副本单写者，保留窗口 64 条、每条 256 字节，支持 16 KiB 应用快照、前缀压实、快照安装与后缀恢复。要求可信消息和独立私有路径。未覆盖自动调度、网络传输、分块快照和映像内容正确性、成员变更、磁盘断电、完整 etcd 或活性。
+- [独立判据及枚举](model.k) 生成 1196 个观察值，期望为真的有 265 个，为假的有 931 个。
+- 输入边界为248 项成员确认组合检查 3 至 7 人各自多数、旧任期与重复确认，288 项跟随者检查三种提交位置、三个任期、四种对端提交位置与八种请求，108 项投票检查三名候选者、三个任期、三种日志位置与四种已有票。另有三副本端到端与 protocol/Agreement.tla 的两组有限交错。未证明任意历史或源码对抽象模型的精化。保留原 644 项。新增 432 项快照安装检查，覆盖四个边界、三种提交、两种应用进度、三个任期、两种边界任期来源与三种报文条件。另有 120 项压实检查，枚举四个应用位置、五个请求位置、三个基址及两种映像长度。两组 TLC 边界从 643、644 增至 1195、1196。旧协议交错模型没有覆盖快照。
+- 契约文件 SHA-256 为 `3936b6e11787da8e595b6f3b4e2afefb83e3030c05428edee3f7200ba0504bc2`。
 
 ## 结果
 
 ```text
-states: 1287 generated, 644 distinct, 0 left on queue, depth 2
-actions (times enabled): Done=643 Evaluate=643
+states: 2391 generated, 1196 distinct, 0 left on queue, depth 2
+actions (times enabled): Done=1195 Evaluate=1195
 VERDICT: PASS
-states: 1289 generated, 645 distinct, 0 left on queue, depth 2
-actions (times enabled): Done=644 Evaluate=644
+states: 2393 generated, 1197 distinct, 0 left on queue, depth 2
+actions (times enabled): Done=1196 Evaluate=1196
 VERDICT: PASS
 ```
 
@@ -21,7 +21,7 @@ TLC 穷举前 N−1 和全部 N 个观察值。每个编号由 K 测试程序的
 
 ## 反例
 
-在临时副本把 `if votes * 2 > n.voters` 改为 `if votes * 2 >= n.voters` 后，第 11 号观察值出现反例。预期 0，实际 1，后置条件 1。模型中反转 Observed 判断也触发 ContractHolds 违规。原始源码未被更改。
+在临时副本把 `if idx <= n.committed && !keep` 改为 `if idx < n.committed && !keep` 后，第 744 号观察值出现反例。预期 0，实际 1，后置条件 0。模型中反转 Observed 判断也触发 ContractHolds 违规。原始源码未被更改。
 
 ## 复核
 
