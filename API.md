@@ -16,7 +16,7 @@ raft_diagnostic(error) -> Diagnostic
 
 ## 实验接口
 
-基于 [Raft 论文图 2](https://raft.github.io/raft.pdf)的固定成员子集。每个 Node 独占一个私有路径，id 从 1 到 voters，集群固定 3 至 7 个投票成员。role 取 0、1、2 分别表示跟随者、候选者和主节点。每条 Entry 至多 256 字节，窗口最多保留 64 条，索引从 1 开始。由调用方按顺序驱动每个副本并提供可信的同集群消息。
+基于 [Raft 论文图 2](https://raft.github.io/raft.pdf)的固定投票组子集。每个 Node 独占一个私有路径，投票者 id 从 1 到 voters，集群固定 3 至 7 个投票成员。role 取 0、1、2 分别表示跟随者、候选者和主节点。每条 Entry 至多 256 字节，窗口最多保留 64 条，索引从 1 开始。由调用方按顺序驱动每个副本并提供可信的同集群消息。
 
 1. record_tick 接收调用方选定的选举超时，到期后落盘自投票并返回非零任期的 Request。将其送给其他副本的 receive，ballot 设为 true。用 record_reply 汇总 Reply，ballot 同样为 true。
 2. 主节点调用 record_proposal 写入本地，尚未提交。对每个目标调用 prepare，取得单条复制或心跳请求。用 receive 和 record_reply 处理请求与确认，此时 ballot 为 false。不匹配时向前回退，重复成功确认不会增加票数。达到多数且记录属于当前任期才推进提交位置，后续复制或心跳传播决定。
@@ -24,7 +24,7 @@ raft_diagnostic(error) -> Diagnostic
 4. campaign、tick、vote、tally、propose、apply_entry、acknowledge 是内存状态转换。需要持久化时使用上述 record 系列与 receive。只有存储成功后才能向对端发回复，遇到存储错误须停止该副本并检查磁盘。逻辑拒绝仍可能推进任期。文件按单写者使用原子替换，不提供多进程互斥。
 5. raft_diagnostic 提供返回码说明。1 为非法输入，2 为旧任期，3 为拒绝投票，4 为前缀不符，5 为角色不符，6 为日志已满，7 为无可用提交，8 为存储失败，9 为同任期冲突或已提交前缀冲突。
 
-未实现网络传输、自动心跳、成员变更和 etcd 线协议。两种验证的范围分别见[输入枚举](verification/README.md)和[协议交错](protocol/README.md)。
+未实现网络传输、自动心跳、投票组变更和 etcd 线协议。两种验证的范围分别见[输入枚举](verification/README.md)和[协议交错](protocol/README.md)。
 
 ## 应用快照与压实
 
@@ -46,3 +46,11 @@ checkpoint 对不超过 16 KiB 的映像仍写入 KRF2。更大映像先原子�
 4. finish_transfer 在数据完整时复核报文、任期和提交边界，再执行持久化安装。成功后才向主节点发送 Reply。主节点应另行维持正常心跳。过期传输不能替代选举或心跳。
 
 当前发送端和接收端都需要在内存中容纳完整映像，分块仅限制单帧大小。使用可信来源，不防恶意伪造或 CRC 碰撞。操作系统断电和跨文件事务不在保证范围内。
+
+### 非投票学习者
+
+调用方用 new_learner(id, voters, out) 初始化新副本，ID 大于 voters 且不超过 7。学习者接受投票者发送的日志与快照，不能参选、投票或充当主节点。KRS1 仍只带投票组大小。
+
+在各投票者上用 record_learner(path, node, id, true) 持久化本地复制目标。change_learner 仅修改内存。目标集合需由调用方分发，尚无集群配置日志。主节点从索引 1 开始复制，prepare 返回 10 时先发快照。学习者确认可推进自己的 matched，但不参与多数判定。caught_up 仅说明该主节点在当前任期已有已提交记录、无待提交后缀且学习者确认到日志末尾，不代表应用已执行或允许直接修改 voters。
+
+用 record_learner(path, node, id, false) 移除复制目标并永久停用本地 ID。调用方负责停止对应进程和向所有副本同步停用信息。恢复后仍拒绝已停用 ID 的确认和重新注册。KRF1 至 KRF3 的第 5、14 字节（从 0 开始）低三位为投票者数量和已投票 ID，高位分别保存学习者和停用位图，位号为 ID 减一。原有无学习者文件保持兼容。旧程序不能读取带非零位图的文件。

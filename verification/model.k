@@ -59,6 +59,7 @@ fn main() {
     for i in 432 { snapshot_case(i); }
     for i in 120 { compact_case(i); }
     for i in 384 { chunk_case(i); }
+    for i in 512 { learner_case(i); }
 }
 fn snapshot_case(i: i64) {
     let idx = 1 + i % 4; let commit = i / 4 % 3; let applied = if i / 12 % 2 == 0 { 0 } else { commit };
@@ -141,4 +142,47 @@ fn chunk_case(i: i64) {
     }
     let good = t.data == expected && (if want { t.header[..] == frame[..46] } else { t.header[..] == prior[..] });
     law(1196 + i, want, rc == 0, good);
+}
+
+fn learner_case(i: i64) {
+    let voters = 3 + i % 4; let bits = (i / 4) % 64; let current = i / 256;
+    let needed = [2, 3, 3, 4];
+    var n = distributed_raft::Node { 1, voters, 3, 1, 1, 0, .. };
+    n.role = 2; n.leader = 1; n.log[1] = distributed_raft::Entry { 2 + current, "data" }; n.matched[1] = 1;
+    var safe = true;
+    for id in 2..8 {
+        let nonvoter = id > voters;
+        let rc = distributed_raft::change_learner(n, id, true);
+        safe = safe && rc == (if nonvoter { 0 } else { 1 });
+        if nonvoter {
+            var l = distributed_raft::Node { .. }; var r = distributed_raft::Request { .. };
+            safe = safe && distributed_raft::new_learner(id, voters, l) && distributed_raft::campaign(l, r) == 5 && l.term == 0;
+            safe = safe && distributed_raft::prepare(n, id, r) == 0;
+            var answer = distributed_raft::Reply { .. };
+            safe = safe && distributed_raft::vote(l, r, answer) == 1 && l.voted == 0;
+            safe = safe && distributed_raft::apply_entry(l, r, answer) == 0 && answer.ok && l.count == 1 && l.committed == 0;
+            var candidate = distributed_raft::Node { 1, voters, .. };
+            safe = safe && distributed_raft::change_learner(candidate, id, true) == 0 && distributed_raft::campaign(candidate, r) == 0;
+            let fake = distributed_raft::Reply { id, 1, true, 0 };
+            safe = safe && distributed_raft::tally(candidate, fake) == 1 && !candidate.votes[id] && candidate.role == 1;
+        }
+    }
+    let eligible = bits & ((1 << (voters - 1)) - 1);
+    let want = current == 1 && 1 + popcount(eligible as u64) >= needed[voters - 3];
+    for j in 6 {
+        let id = 7 - j;
+        if (bits & (1 << (id - 2))) == 0 { continue; }
+        let ack = distributed_raft::Reply { id, 3, true, 1 };
+        for repeat in 2 { safe = safe && distributed_raft::acknowledge(n, ack) == 0; }
+        safe = safe && n.matched[id] == 1;
+        if id > voters { safe = safe && n.committed == 0; }
+    }
+    for id in (voters + 1)..8 {
+        let seen = (bits & (1 << (id - 2))) != 0;
+        safe = safe && distributed_raft::caught_up(n, id) == (want && seen);
+        safe = safe && distributed_raft::change_learner(n, id, false) == 0 && n.matched[id] == 0 && n.next[id] == 0;
+        let late = distributed_raft::Reply { id, 4, true, 1 };
+        safe = safe && distributed_raft::acknowledge(n, late) == 1 && n.term == 3 && distributed_raft::change_learner(n, id, true) == 1;
+    }
+    law(1580 + i, want, n.committed == 1, safe && n.role == 2 && n.learners == 0);
 }

@@ -25,6 +25,7 @@ fn replay(path: const u8[:], n: distributed_raft::Node&) {
     assert(distributed_raft::take(fresh, e) == 7 && fresh.applied == 2);
 }
 fn main() {
+    learner_replay();
     chunks();
     snapshot_replay();
     var dir = str(""); assert(temp_dir(dir)); let prefix = str(dir, "/raft-", random_seed());
@@ -147,4 +148,39 @@ fn chunks() {
     image[1] = 9; assert(write_file_atomic(side, image));
     assert(!distributed_raft::restore(x, 1, 3, c) && c.id == 3 && c.image[..] == "small");
     print("K0788 98304-byte snapshot resumed at 32768, verified before install and suffix replay");
+}
+
+fn learner_replay() {
+    var dir = str(""); assert(temp_dir(dir)); let prefix = str(dir, "/learn-", random_seed());
+    let x = str(prefix, "-1"); let y = str(prefix, "-2"); let z = str(prefix, "-7");
+    defer { delete_file(x); delete_file(y); delete_file(z); }
+    var a = distributed_raft::Node { 1, 3, .. }; var b = distributed_raft::Node { 2, 3, .. }; var l = distributed_raft::Node { .. };
+    elect(x, a, y, b);
+    append(x, a, "first"); send(x, a, y, b, 0);
+    var e = distributed_raft::Entry { .. }; assert(distributed_raft::take(a, e) == 0);
+    assert(distributed_raft::checkpoint(x, a, 1, "first") == 0);
+    assert(distributed_raft::record_learner("", a, 7, true) == 8 && !distributed_raft::learner(a, 7));
+    assert(distributed_raft::record_learner(x, a, 7, true) == 0);
+    assert(distributed_raft::new_learner(7, 3, l));
+    var r = distributed_raft::Request { .. }; var ack = distributed_raft::Reply { .. };
+    assert(distributed_raft::prepare(a, 7, r) == 10);
+    var packet = str(""); assert(distributed_raft::snapshot_packet(x, a, packet) == 0);
+    assert(distributed_raft::receive_snapshot(z, l, packet, ack) == 0 && l.base == 1);
+    assert(distributed_raft::record_reply(x, a, ack, false) == 0 && distributed_raft::caught_up(a, 7));
+    append(x, a, "second"); send(x, a, z, l, 0);
+    assert(l.count == 2 && a.committed == 1 && !distributed_raft::caught_up(a, 7));
+    send(x, a, y, b, 0); send(x, a, z, l, 0);
+    assert(distributed_raft::caught_up(a, 7) && l.committed == 2);
+    assert(distributed_raft::restore(z, 7, 3, l) && l.image[..] == "first" && distributed_raft::learner(l, 7));
+    assert(distributed_raft::take(l, e) == 0 && e.data[..] == "second");
+    assert(distributed_raft::record_tick(z, l, 1, r) == 5 && l.term == 1);
+    let ballot = distributed_raft::Request { 2, 2, 2, 1, .. };
+    assert(distributed_raft::receive(z, l, ballot, true, ack) == 1 && l.voted == 0);
+    assert(distributed_raft::restore(x, 1, 3, a) && distributed_raft::learner(a, 7));
+    elect(x, a, y, b); assert(a.next[7] == 1 && !distributed_raft::caught_up(a, 7));
+    assert(distributed_raft::record_learner(x, a, 7, false) == 0);
+    assert(distributed_raft::restore(x, 1, 3, a) && !distributed_raft::learner(a, 7));
+    assert(distributed_raft::record_learner(x, a, 7, true) == 1);
+    assert(distributed_raft::record_reply(x, a, ack, false) == 1);
+    print("K0788 learner snapshot, suffix, quorum exclusion, restart and retirement OK");
 }
