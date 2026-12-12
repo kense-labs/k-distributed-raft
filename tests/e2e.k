@@ -25,6 +25,7 @@ fn replay(path: const u8[:], n: distributed_raft::Node&) {
     assert(distributed_raft::take(fresh, e) == 7 && fresh.applied == 2);
 }
 fn main() {
+    chunks();
     snapshot_replay();
     var dir = str(""); assert(temp_dir(dir)); let prefix = str(dir, "/raft-", random_seed());
     let x = str(prefix, "-1"); let y = str(prefix, "-2"); let z = str(prefix, "-3");
@@ -104,4 +105,46 @@ fn snapshot_replay() {
         assert(result == state && distributed_raft::take(fresh, e) == 7);
     }
     print("K0788 checkpoint 64/128, lagging replica installed snapshot and recovered 130 entries");
+}
+
+fn chunks() {
+    var dir = str(""); assert(temp_dir(dir)); let prefix = str(dir, "/krs-", random_seed());
+    let x = str(prefix, "-1"); let y = str(prefix, "-2"); let z = str(prefix, "-3"); let file = str(prefix, "-partial");
+    defer { delete_file(x); delete_file(y); delete_file(z); delete_file(file); }
+    var a = distributed_raft::Node { 1, 3, .. }; var b = distributed_raft::Node { 2, 3, .. }; var c = distributed_raft::Node { 3, 3, .. };
+    elect(x, a, y, b); append(x, a, "set"); send(x, a, y, b, 0);
+    var e = distributed_raft::Entry { .. }; assert(distributed_raft::take(a, e) == 0);
+    var image = str(""); for i in 98304 { image.push((i % 251) as u8); }
+    assert(distributed_raft::checkpoint(x, a, 1, image) == 0 && a.external == image.len && a.image.len == 0);
+    let side = str(x, ".snapshot-1-", a.digest); let other = str(z, ".snapshot-1-", a.digest);
+    defer { delete_file(side); delete_file(other); }
+    var msg = str(""); assert(distributed_raft::snapshot(a, msg) == 1);
+    assert(distributed_raft::snapshot_packet(x, a, msg) == 0 && msg.len == image.len + 34);
+    var t = distributed_raft::Transfer { .. }; var frame = str(""); var ack = distributed_raft::Reply { sender: 7, .. };
+    assert(distributed_raft::make_chunk(msg, 4096, 4096, frame) == 0);
+    assert(distributed_raft::accept_chunk(t, frame) == 4 && t.header.len == 0);
+    for i in 24 {
+        assert(distributed_raft::make_chunk(msg, i * 4096, 4096, frame) == 0);
+        var broken = str(frame); broken[54] = broken[54] ^ 1;
+        assert(distributed_raft::accept_chunk(t, broken) == 1 && t.data.len == i * 4096);
+        assert(distributed_raft::accept_chunk(t, frame) == 0 && distributed_raft::accept_chunk(t, frame) == 0 && t.data.len == (i + 1) * 4096);
+        if i == 7 {
+            assert(distributed_raft::finish_transfer(z, c, t, ack) == 4 && ack.sender == 7 && !file_exists(z));
+            assert(distributed_raft::save_transfer(file, t)); distributed_raft::reset_transfer(t);
+            assert(distributed_raft::resume_transfer(file, t) && t.data.len == 32768);
+            assert(append_file(file, "x") && !distributed_raft::resume_transfer(file, t) && t.data.len == 32768);
+        }
+    }
+    assert(distributed_raft::finish_transfer("", c, t, ack) == 8 && c.base == 0 && ack.sender == 7);
+    for j in 2 { assert(distributed_raft::finish_transfer(z, c, t, ack) == 0 && ack.index == 1 && ack.ok); }
+    assert(distributed_raft::record_reply(x, a, ack, false) == 0);
+    assert(distributed_raft::restore(z, 3, 3, c) && c.applied == 1 && c.external == image.len);
+    var restored = str(""); assert(distributed_raft::read_image(z, c, restored) && restored == image);
+    append(x, a, "tail"); send(x, a, z, c, 0); send(x, a, z, c, 0);
+    assert(distributed_raft::restore(z, 3, 3, c) && distributed_raft::take(c, e) == 0 && e.data[..] == "tail");
+    assert(distributed_raft::checkpoint(z, c, 2, "small") == 0 && !file_exists(other));
+    assert(distributed_raft::restore(z, 3, 3, c) && c.image[..] == "small" && c.external == 0);
+    image[1] = 9; assert(write_file_atomic(side, image));
+    assert(!distributed_raft::restore(x, 1, 3, c) && c.id == 3 && c.image[..] == "small");
+    print("K0788 98304-byte snapshot resumed at 32768, verified before install and suffix replay");
 }

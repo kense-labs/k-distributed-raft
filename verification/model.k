@@ -58,6 +58,7 @@ fn main() {
     } } } }
     for i in 432 { snapshot_case(i); }
     for i in 120 { compact_case(i); }
+    for i in 384 { chunk_case(i); }
 }
 fn snapshot_case(i: i64) {
     let idx = 1 + i % 4; let commit = i / 4 % 3; let applied = if i / 12 % 2 == 0 { 0 } else { commit };
@@ -102,4 +103,42 @@ fn compact_case(i: i64) {
         if n.log[j + 1].term != j + offset + 1 || n.log[j + 1].data[..] != str(offset + j)[..] { safe = false; }
     }
     law(1076 + i, valid, rc == 0, safe);
+}
+
+// Prefixes of 0, 2, 4 and 6 bytes, all starts and two lengths. The oracle
+// below only compares byte intervals; it does not call the delivery code.
+fn chunk_case(i: i64) {
+    let prefix = i % 4 * 2; let offset = i / 4 % 6; let width = 1 + i / 24 % 2; let mode = i / 48;
+    let image = "a\0bcde"; let end = if offset + width > 6 { 6 } else { offset + width };
+    var node = distributed_raft::Node { 1, 3, 3, 1, 9, 9, .. };
+    node.applied = 9; node.base = 9; node.log[0].term = 2; node.image = image; node.role = 2; node.leader = 1;
+    var packet = str(""); var frame = str(""); var t = distributed_raft::Transfer { .. };
+    assert(distributed_raft::snapshot(node, packet) == 0);
+    if prefix > 0 {
+        assert(distributed_raft::make_chunk(packet, 0, prefix, frame) == 0 && distributed_raft::accept_chunk(t, frame) == 0);
+    }
+    let prior = str(t.header);
+    assert(distributed_raft::make_chunk(packet, offset, width, frame) == 0);
+    if mode == 1 { frame[54] = frame[54] ^ 1; }
+    if mode == 2 { frame.pop(); }
+    if mode >= 3 {
+        for j in 4 { frame.pop(); }
+        if mode == 3 { frame[8] = 4; }
+        if mode == 4 { frame[46] = 7; }
+        if mode == 5 { frame[34] = 0; }
+        if mode == 6 { frame[54] = frame[54] ^ 1; }
+        if mode == 7 { frame[18] = 10; }
+        distributed_raft::seal(frame);
+    }
+    let replay = end <= prefix;
+    let append = offset == prefix;
+    let want = (mode == 0 && (replay || append)) || (mode == 6 && append && end < 6) || (mode == 7 && prefix == 0 && offset == 0);
+    let rc = distributed_raft::accept_chunk(t, frame);
+    var expected = str(image[..prefix]);
+    if want && append {
+        expected.append(image[offset..end]);
+        if mode == 6 { expected[offset] = expected[offset] ^ 1; }
+    }
+    let good = t.data == expected && (if want { t.header[..] == frame[..46] } else { t.header[..] == prior[..] });
+    law(1196 + i, want, rc == 0, good);
 }
