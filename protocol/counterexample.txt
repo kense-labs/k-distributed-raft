@@ -1,0 +1,89 @@
+State 1: <Initial predicate>
+/\ slot = <<0, 0, 0>>
+/\ decided = {}
+/\ term = <<0, 0, 0>>
+/\ value = <<0, 0>>
+/\ ack = <<{}, {}>>
+/\ votes = <<{}, {}>>
+
+State 2: <Start line 17, col 3 to line 21, col 35 of module Agreement>
+/\ slot = <<0, 0, 0>>
+/\ decided = {}
+/\ term = <<1, 0, 0>>
+/\ value = <<1, 0>>
+/\ ack = <<{}, {}>>
+/\ votes = <<{1}, {}>>
+
+State 3: <Grant line 23, col 3 to line 27, col 41 of module Agreement>
+/\ slot = <<0, 0, 0>>
+/\ decided = {}
+/\ term = <<1, 1, 0>>
+/\ value = <<1, 0>>
+/\ ack = <<{}, {}>>
+/\ votes = <<{1, 2}, {}>>
+
+State 4: <Store line 30, col 3 to line 33, col 43 of module Agreement>
+/\ slot = <<1, 0, 0>>
+/\ decided = {}
+/\ term = <<1, 1, 0>>
+/\ value = <<1, 0>>
+/\ ack = <<{1}, {}>>
+/\ votes = <<{1, 2}, {}>>
+
+State 5: <Receive line 35, col 3 to line 39, col 38 of module Agreement>
+/\ slot = <<1, 0, 1>>
+/\ decided = {}
+/\ term = <<1, 1, 1>>
+/\ value = <<1, 0>>
+/\ ack = <<{1, 3}, {}>>
+/\ votes = <<{1, 2}, {}>>
+
+State 6: <Commit line 41, col 3 to line 43, col 44 of module Agreement>
+/\ slot = <<1, 0, 1>>
+/\ decided = {1}
+/\ term = <<1, 1, 1>>
+/\ value = <<1, 0>>
+/\ ack = <<{1, 3}, {}>>
+/\ votes = <<{1, 2}, {}>>
+
+State 7: <Start line 17, col 3 to line 21, col 35 of module Agreement>
+/\ slot = <<1, 0, 1>>
+/\ decided = {1}
+/\ term = <<1, 2, 1>>
+/\ value = <<1, 2>>
+/\ ack = <<{1, 3}, {}>>
+/\ votes = <<{1, 2}, {2}>>
+
+State 8: <Grant line 23, col 3 to line 27, col 41 of module Agreement>
+/\ slot = <<1, 0, 1>>
+/\ decided = {1}
+/\ term = <<2, 2, 1>>
+/\ value = <<1, 2>>
+/\ ack = <<{1, 3}, {}>>
+/\ votes = <<{1, 2}, {1, 2}>>
+
+State 9: <Store line 30, col 3 to line 33, col 43 of module Agreement>
+/\ slot = <<1, 2, 1>>
+/\ decided = {1}
+/\ term = <<2, 2, 1>>
+/\ value = <<1, 2>>
+/\ ack = <<{1, 3}, {2}>>
+/\ votes = <<{1, 2}, {1, 2}>>
+
+State 10: <Receive line 35, col 3 to line 39, col 38 of module Agreement>
+/\ slot = <<2, 2, 1>>
+/\ decided = {1}
+/\ term = <<2, 2, 1>>
+/\ value = <<1, 2>>
+/\ ack = <<{1, 3}, {1, 2}>>
+/\ votes = <<{1, 2}, {1, 2}>>
+
+State 11: <Commit line 41, col 3 to line 43, col 44 of module Agreement>
+/\ slot = <<2, 2, 1>>
+/\ decided = {1, 2}
+/\ term = <<2, 2, 1>>
+/\ value = <<1, 2>>
+/\ ack = <<{1, 3}, {1, 2}>>
+/\ votes = <<{1, 2}, {1, 2}>>
+
+1196 states generated, 456 distinct states found, 108 states left on queue.
