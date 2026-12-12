@@ -3,8 +3,8 @@ import std;
 import os;
 import .internal.ballot_crc;
 
-// Stable voters, consecutive IDs 1..voters. Slot zero holds the snapshot boundary term. All protocol indices are absolute.
-struct Entry { term: i64 = 0, data: u8[..256] = "" }
+// Initial voters, consecutive IDs 1..voters. Slot zero holds the snapshot boundary term. All protocol indices are absolute.
+struct Entry { term: i64 = 0, data: u8[..256] = "", config: i64 = 0 }
 struct Node {
     id:       i64     = 0, voters: i64 = 0, term: i64 = 0, voted: i64 = 0,
     count:    i64     = 0, committed: i64 = 0, log: Entry[65] = [default<Entry>(); 65],
@@ -22,9 +22,70 @@ fn raft_diagnostic(code: i64) -> const u8[:] {
     if code == 6 { return "log full"; } if code == 7 { return "nothing committed to apply"; }
     if code == 8 { return "storage failed"; } if code == 10 { return "snapshot required"; } return "inconsistent entry";
 }
-fn member(n: const Node&, id: i64) -> bool { return n.voters >= 3 && n.voters <= 7 && id >= 1 && id <= n.voters; }
+// A stable configuration is a prefix. A joint configuration carries the
+// old size in its low bits and the direction of the change above them.
+struct Group { old: i64 = 0, target: i64 = 0 }
+fn group(code: i64, initial: i64) -> Group {
+    if code == 0 { return Group { initial, initial }; }
+    let first = code & 7;
+    let last = if code < 8 { first } else if code < 16 { first + 1 } else { first - 1 };
+    if code < 0 || code >= 24 || first < initial || last < initial || last > 7 { return Group { .. }; }
+    return Group { first, last };
+}
+fn config_at(n: const Node&, index: i64) -> i64 {
+    if n.base < 0 || index < n.base || index - n.base > 64 { return 0; }
+    for j in (index - n.base + 1) {
+        let c = n.log[index - n.base - j].config;
+        if c != 0 { return c; }
+    }
+    return 0;
+}
+fn active(n: const Node&) -> Group { return group(config_at(n, n.count), n.voters); }
+fn limit(g: Group) -> i64 { return if g.old > g.target { g.old } else { g.target }; }
+fn transition(n: const Node&, before: i64, code: i64) -> bool {
+    let a = group(before, n.voters); let b = group(code, n.voters);
+    if code == 0 || b.old == 0 { return false; }
+    if a.old == a.target { return a.old == b.old && b.old != b.target; }
+    return b.old == a.target && b.target == b.old;
+}
+fn quorum(n: const Node&, index: i64) -> bool {
+    let g = active(n); var left = 0; var right = 0;
+    for i in limit(g) {
+        let id = i + 1;
+        if (if index == 0 { n.votes[id] } else { n.matched[id] >= index }) {
+            if id <= g.old { left += 1; }
+            if id <= g.target { right += 1; }
+        }
+    }
+    return left * 2 > g.old && right * 2 > g.target;
+}
+fn member(n: const Node&, id: i64) -> bool { return n.voters >= 3 && n.voters <= 7 && id >= 1 && id <= limit(active(n)); }
+fn reconfigure(n: Node&, target: i64) -> i64 {
+    if !valid(n) || target < n.voters || target > 7 { return 1; }
+    if n.role != 2 || n.leader != n.id || n.term == 0 || n.committed != n.count || n.log[n.count - n.base].term != n.term { return 5; }
+    let g = active(n);
+    var code = target;
+    if g.old == g.target {
+        if target == g.old + 1 {
+            if !caught_up(n, target) { return 5; }
+            code = 8 + g.old;
+        } else if target == g.old - 1 {
+            if n.id > target { return 5; }
+            code = 16 + g.old;
+        } else { return 1; }
+    } else if target != g.target || n.id > target { return 5; }
+    if !transition(n, config_at(n, n.count), code) { return 1; }
+    let rc = propose(n, ""); if rc != 0 { return rc; }
+    n.log[n.count - n.base].config = code;
+    return 0;
+}
+fn record_config(path: const u8[:], n: Node&, target: i64) -> i64 {
+    var staged = n; let rc = reconfigure(staged, target);
+    if rc != 0 { return rc; }
+    return if publish(path, n, staged) { 0 } else { 8 };
+}
 fn learner(n: const Node&, id: i64) -> bool {
-    return id > n.voters && id >= 4 && id <= 7 && (n.learners & (1 << (id - 1))) != 0;
+    return !member(n, id) && id > n.voters && id >= 4 && id <= 7 && (n.learners & (1 << (id - 1))) != 0;
 }
 fn replica(n: const Node&, id: i64) -> bool {
     return id != n.id && (member(n, id) || learner(n, id));
@@ -33,12 +94,21 @@ fn valid(n: const Node&) -> bool {
     if n.voters < 3 || n.voters > 7 { return false; }
     let masks = n.learners | n.retired;
     if masks < 0 || masks > 127 || (masks & ((1 << n.voters) - 1)) != 0 || (n.learners & n.retired) != 0 { return false; }
-    if learner(n, n.id) && (n.role != 0 || n.voted != 0) { return false; }
+    if learner(n, n.id) && n.role != 0 { return false; }
     if n.external != 0 && (n.base < 1 || n.external <= 16384 || n.external > 67108864 || n.image.len != 0) { return false; }
     if n.external == 0 && n.digest != 0 { return false; }
     if (!member(n, n.id) && !learner(n, n.id)) || n.term < 0 || n.base < 0 || n.count < n.base || n.count > 9223372036854775806 || n.count - n.base > 64 || n.committed < n.base || n.committed > n.count || n.applied < n.base || n.applied > n.committed { return false; }
-    if n.voted < 0 || n.voted > n.voters || (n.term == 0 && n.voted != 0) || n.log[0].term < 0 || n.log[0].term > n.term || ((n.base == 0) != (n.log[0].term == 0)) || (n.base == 0 && n.image.len != 0) || n.role < 0 || n.role > 2 { return false; }
+    if n.voted < 0 || n.voted > 7 || (n.voted > n.voters && ((masks & (1 << (n.voted - 1))) == 0)) || (n.term == 0 && n.voted != 0) || n.log[0].term < 0 || n.log[0].term > n.term || ((n.base == 0) != (n.log[0].term == 0)) || (n.base == 0 && n.image.len != 0) || n.role < 0 || n.role > 2 { return false; }
+    var code = n.log[0].config;
+    if (n.base == 0 && code != 0) || group(code, n.voters).old == 0 { return false; }
+    if (n.retired & ((1 << limit(active(n))) - 1)) != 0 { return false; }
+    var pending = false;
     for j in (n.count - n.base) {
+        let c = n.log[j + 1].config;
+        if c != 0 {
+            if pending || !transition(n, code, c) || n.log[j + 1].data.len != 0 { return false; }
+            code = c; pending = n.base + j + 1 > n.committed;
+        }
         let t = n.log[j + 1].term; if t < 1 || t > n.term || t < n.log[j].term { return false; }
     }
     return true;
@@ -79,10 +149,9 @@ fn tally(n: Node&, r: const Reply&) -> i64 {
     if r.term < n.term { return 2; }
     if n.role != 1 { return 5; }
     if r.ok { n.votes[r.sender] = true; }
-    var yes = 0; for i in n.voters { if n.votes[i + 1] { yes += 1; } }
-    if yes * 2 > n.voters {
+    if quorum(n, 0) {
         n.role = 2; n.leader = n.id; n.matched[n.id] = n.count;
-        for i in n.voters { n.next[i + 1] = n.count + 1; }
+        for i in limit(active(n)) { n.next[i + 1] = n.count + 1; }
         for id in 4..8 { if learner(n, id) { n.next[id] = 1; } }
     }
     return 0;
@@ -104,7 +173,7 @@ fn prepare(n: const Node&, target: i64, r: Request&) -> i64 {
 // Empty entry term denotes a heartbeat, which only confirms the matching prefix.
 fn apply_entry(n: Node&, r: const Request&, reply: Reply&) -> i64 {
     if !request_valid(n, r) || r.commit < 0 || r.commit > 9223372036854775806 || r.entry.term < 0 || r.entry.term > r.term { return 1; }
-    if r.entry.term == 0 { if r.entry.data.len != 0 { return 1; } }
+    if r.entry.term == 0 { if r.entry.config != 0 || r.entry.data.len != 0 { return 1; } }
     else if r.prev == 9223372036854775806 || r.entry.term < r.prev_term { return 1; }
     if r.term > n.term { follow(n, r.term); }
     reply = Reply { n.id, n.term, false, r.prev };
@@ -117,9 +186,18 @@ fn apply_entry(n: Node&, r: const Request&, reply: Reply&) -> i64 {
     if r.entry.term != 0 {
         confirmed += 1; if confirmed - n.base > 64 { return 6; }
         if confirmed <= n.count && n.log[confirmed - n.base].term == r.entry.term {
-            if n.log[confirmed - n.base].data[..] != r.entry.data[..] { return 9; }
+            if n.log[confirmed - n.base].config != r.entry.config || n.log[confirmed - n.base].data[..] != r.entry.data[..] { return 9; }
         } else {
             if confirmed <= n.committed { return 9; }
+            if r.entry.config != 0 {
+                if r.entry.data.len != 0 || !transition(n, config_at(n, r.prev), r.entry.config) { return 9; }
+                for j in (r.prev - n.base) {
+                    if n.base + j + 1 > n.committed && n.base + j + 1 > r.commit && n.log[j + 1].config != 0 { return 9; }
+                }
+                let top = limit(group(r.entry.config, n.voters));
+                if (n.retired & ((1 << top) - 1)) != 0 { return 9; }
+                if top > n.voters { n.learners |= (1 << top) - (1 << n.voters); }
+            }
             for j in confirmed..n.count { n.log[j + 1 - n.base] = Entry { .. }; }
             n.count = confirmed; n.log[confirmed - n.base] = r.entry;
         }
@@ -143,8 +221,7 @@ fn acknowledge(n: Node&, r: const Reply&) -> i64 {
     for j in (n.count - n.committed) {
         let pos = n.count - j;
         if n.log[pos - n.base].term != n.term { continue; }
-        var votes = 0; for k in n.voters { if n.matched[k + 1] >= pos { votes += 1; } }
-        if votes * 2 > n.voters { n.committed = pos; break; }
+        if quorum(n, pos) { n.committed = pos; break; }
     }
     return 0;
 }
@@ -163,14 +240,15 @@ fn get64(data: const u8[:], pos: i64) -> i64 {
 }
 fn encode(n: const Node&, out: u8[>..]&) -> bool {
     if !valid(n) { return false; }
-    var b = str(if n.base == 0 { "KRF1" } else if n.external > 0 { "KRF3" } else { "KRF2" }); b.push(n.id as u8); b.push((n.voters | n.learners) as u8); put64(b, n.term);
+    var b = str(if n.base == 0 { "KRF1" } else if n.external > 0 { "KRF3" } else { "KRF2" }); b.push(n.id as u8); b.push((n.voters | n.learners | (if n.log[0].config != 0 { 128 } else { 0 })) as u8); put64(b, n.term);
     b.push((n.voted | n.retired) as u8); b.push((n.committed - n.base) as u8); b.push((n.count - n.base) as u8);
     if n.base != 0 {
+        if n.log[0].config != 0 { b.push(n.log[0].config as u8); }
         put64(b, n.base); put64(b, n.log[0].term); if n.external > 0 { put64(b, n.external); put64(b, n.digest); }
         else { put64(b, n.image.len); b.append(n.image); }
     }
     for i in (n.count - n.base) {
-        let e = n.log[i + 1]; put64(b, e.term); b.push((e.data.len / 256) as u8); b.push((e.data.len % 256) as u8); b.append(e.data);
+        let e = n.log[i + 1]; put64(b, e.term); b.push((e.data.len / 256 + 2 * e.config) as u8); b.push((e.data.len % 256) as u8); b.append(e.data);
     }
     let check = ballot_crc::checksum(b);
     for j in 4 { b.push(((check >> (8 * j)) & 255) as u8); }
@@ -178,13 +256,17 @@ fn encode(n: const Node&, out: u8[>..]&) -> bool {
 }
 // Applications rebuild from the committed prefix on restart.
 fn decode(data: const u8[:], id: i64, voters: i64, n: Node&) -> bool {
-    if data.len < 21 || data.len > 33453 || (data[..4] != "KRF1" && data[..4] != "KRF2" && data[..4] != "KRF3") || data[4] != id || (data[5] & 7) != voters || data[16] > 64 { return false; }
+    if data.len < 21 || data.len > 33454 || (data[..4] != "KRF1" && data[..4] != "KRF2" && data[..4] != "KRF3") || data[4] != id || (data[5] & 7) != voters || data[16] > 64 { return false; }
     let end = data.len - 4; var crc: u32 = 0;
     for j in 4 { crc |= (data[end + j] as u32) << (8 * j); }
     if !ballot_crc::verify(data[..end], crc) { return false; }
     var state = Node { id, voters, get64(data, 6), data[14] & 7, data[16], data[15], .. };
-    state.learners = data[5] & 248; state.retired = data[14] & 248;
+    state.learners = data[5] & 120; state.retired = data[14] & 248;
     var p = 17;
+    if data[5] >= 128 {
+        if data[..4] == "KRF1" || p >= end || data[p] == 0 { return false; }
+        state.log[0].config = data[p]; p += 1;
+    }
     if data[..4] != "KRF1" {
         let base = get64(data, p); let term = get64(data, p + 8); let len = get64(data, p + 16);
         if base < 1 || term < 1 || len < 0 || len > 67108864 || state.committed > state.count || base > 9223372036854775806 - state.count { return false; }
@@ -201,15 +283,15 @@ fn decode(data: const u8[:], id: i64, voters: i64, n: Node&) -> bool {
     }
     for i in (state.count - state.base) {
         if p + 10 > end { return false; }
-        let t = get64(data, p); let size = (data[p + 8] as i64) * 256 + data[p + 9]; p += 10;
+        let t = get64(data, p); let c = (data[p + 8] as i64) / 2; let size = ((data[p + 8] as i64) & 1) * 256 + data[p + 9]; p += 10;
         if size > 256 || p + size > end { return false; }
-        state.log[i + 1] = Entry { t, data[p..p + size] }; p += size;
+        state.log[i + 1] = Entry { t, data[p..p + size], c }; p += size;
     }
     if p != end || !valid(state) { return false; }
     n = state; return true;
 }
 fn restore(path: const u8[:], id: i64, voters: i64, out: Node&) -> bool {
-    if path.len == 0 || contains(path, 0) || stat_kind(path, false) != 1 || stat_size(path, false) > 33453 { return false; }
+    if path.len == 0 || contains(path, 0) || stat_kind(path, false) != 1 || stat_size(path, false) > 33454 { return false; }
     var data = str(""); var staged = Node { .. };
     if !read_file(path, data) || !decode(data, id, voters, staged) { return false; }
     if staged.external > 0 { var image = str(""); if !read_image(path, staged, image) { return false; } }
@@ -223,9 +305,9 @@ fn publish(path: const u8[:], n: Node&, staged: const Node&) -> bool {
     if staged.base < n.base || (staged.base == n.base && (staged.image[..] != n.image[..] || staged.external != n.external || staged.digest != n.digest)) { return false; }
     if staged.base <= n.committed {
         let delta = staged.base - n.base;
-        if n.log[delta].term != staged.log[0].term { return false; }
+        if config_at(n, staged.base) != staged.log[0].config || n.log[delta].term != staged.log[0].term { return false; }
         for i in (n.committed - staged.base) {
-            if n.log[delta + i + 1].term != staged.log[i + 1].term || n.log[delta + i + 1].data[..] != staged.log[i + 1].data[..] { return false; }
+            if n.log[delta + i + 1].config != staged.log[i + 1].config || n.log[delta + i + 1].term != staged.log[i + 1].term || n.log[delta + i + 1].data[..] != staged.log[i + 1].data[..] { return false; }
         }
     }
     var old = str(""); var data = str("");
@@ -270,11 +352,12 @@ fn record_proposal(path: const u8[:], n: Node&, data: const u8[:]) -> i64 {
 
 // Caller supplies the application image at exactly the last applied index.
 fn trim_prefix(n: Node&, boundary: i64, term: i64, image: const u8[:], keep: bool) {
+    let code = config_at(n, boundary);
     let suffix = if keep { n.count - boundary } else { 0 };
     let shift = boundary - n.base;
     for j in suffix { n.log[j + 1] = n.log[shift + j + 1]; }
     for j in suffix..64 { n.log[j + 1] = Entry { .. }; }
-    n.log[0] = Entry { term, "" }; n.base = boundary; n.count = boundary + suffix;
+    n.log[0] = Entry { term, "", code }; n.base = boundary; n.count = boundary + suffix;
     n.applied = boundary; if n.committed < boundary { n.committed = boundary; }
     if image.len <= 16384 { n.external = 0; n.digest = 0; n.image = image; }
     else { n.external = image.len; n.digest = ballot_crc::checksum(image); n.image = ""; }
@@ -297,7 +380,8 @@ fn checkpoint(path: const u8[:], n: Node&, index: i64, image: const u8[:]) -> i6
 fn snapshot(n: const Node&, out: u8[>..]&) -> i64 {
     if !valid(n) || n.base == 0 || n.external != 0 { return 1; }
     if n.role != 2 { return 5; }
-    var b = str("KRS1"); b.push(n.id as u8); b.push(n.voters as u8);
+    if n.id > limit(group(n.log[0].config, n.voters)) { return 10; }
+    var b = str("KRS1"); b.push(n.id as u8); b.push((n.voters + 8 * n.log[0].config) as u8);
     put64(b, n.term); put64(b, n.base); put64(b, n.log[0].term); b.append(n.image);
     let crc = ballot_crc::checksum(b);
     for j in 4 { b.push(((crc >> (8 * j)) & 255) as u8); }
@@ -308,7 +392,10 @@ fn install(n: Node&, msg: const u8[:], reply: Reply&) -> i64 {
     return install_packet(n, msg, reply);
 }
 fn install_packet(n: Node&, msg: const u8[:], reply: Reply&) -> i64 {
-    if !valid(n) || msg.len < 34 || msg.len > 67108898 || msg[..4] != "KRS1" || !peer(n, msg[4]) || msg[5] != n.voters { return 1; }
+    if !valid(n) || msg.len < 34 || msg.len > 67108898 || msg[..4] != "KRS1" || !peer(n, msg[4]) || (msg[5] & 7) != n.voters { return 1; }
+    let code = (msg[5] as i64) / 8;
+    let top = limit(group(code, n.voters));
+    if top == 0 || msg[4] > top || (n.retired & ((1 << top) - 1)) != 0 { return 1; }
     let end = msg.len - 4; var crc: u32 = 0;
     for j in 4 { crc |= (msg[end + j] as u32) << (8 * j); }
     if !ballot_crc::verify(msg[..end], crc) { return 1; }
@@ -320,13 +407,18 @@ fn install_packet(n: Node&, msg: const u8[:], reply: Reply&) -> i64 {
     follow(n, term); n.leader = sender; n.elapsed = 0; reply.term = term;
     if idx < n.base { return 10; }
     let keep = idx <= n.count && n.log[idx - n.base].term == last;
+    if keep && code != config_at(n, idx) { return 9; }
     if idx <= n.committed && !keep { return 9; }
     if idx > n.committed && last < n.log[n.committed - n.base].term { return 9; }
     if idx == n.base {
         if n.external == 0 && n.image[..] != msg[30..end] { return 9; }
         if n.external > 0 && (n.external != end - 30 || !ballot_crc::verify(msg[30..end], n.digest)) { return 9; }
     }
-    if idx > n.applied { trim_prefix(n, idx, last, msg[30..end], keep); }
+    if idx > n.applied {
+        trim_prefix(n, idx, last, msg[30..end], keep);
+        n.log[0].config = code;
+        if top > n.voters { n.learners |= (1 << top) - (1 << n.voters); }
+    }
     reply.ok = true; return 0;
 }
 fn receive_snapshot(path: const u8[:], n: Node&, msg: const u8[:], reply: Reply&) -> i64 {
@@ -360,7 +452,8 @@ fn snapshot_packet(path: const u8[:], n: const Node&, out: u8[>..]&) -> i64 {
     if n.external == 0 { return snapshot(n, out); }
     if n.role != 2 { return 5; }
     var image = str(""); if !read_image(path, n, image) { return 8; }
-    var b = str("KRS1"); b.push(n.id as u8); b.push(n.voters as u8);
+    if n.id > limit(group(n.log[0].config, n.voters)) { return 10; }
+    var b = str("KRS1"); b.push(n.id as u8); b.push((n.voters + 8 * n.log[0].config) as u8);
     put64(b, n.term); put64(b, n.base); put64(b, n.log[0].term); b.append(image);
     let crc = ballot_crc::checksum(b); for j in 4 { b.push(((crc >> (8 * j)) & 255) as u8); }
     out.clear(); out.append(b); return 0;
@@ -389,7 +482,7 @@ fn make_chunk(packet: const u8[:], offset: i64, limit: i64, out: u8[>..]&) -> i6
     out.clear(); out.append(frame); return 0;
 }
 fn chunk_header(h: const u8[:]) -> bool {
-    if h.len < 46 || h[..8] != "KRC1KRS1" || h[9] < 3 || h[9] > 7 || h[8] < 1 || h[8] > h[9] { return false; }
+    if h.len < 46 || h[..8] != "KRC1KRS1" || (h[9] & 7) < 3 || group((h[9] as i64) / 8, h[9] & 7).old == 0 || h[8] < 1 || h[8] > limit(group((h[9] as i64) / 8, h[9] & 7)) { return false; }
     let term = get64(h, 10); let idx = get64(h, 18); let last = get64(h, 26); let size = get64(h, 34);
     return term >= 1 && idx >= 1 && idx <= 9223372036854775806 && last >= 1 && last <= term && size >= 0 && size <= 67108864;
 }
@@ -432,7 +525,7 @@ fn finish_transfer(path: const u8[:], n: Node&, t: const Transfer&, reply: Reply
 
 // Local replication targets only. Retiring an ID prevents delayed replies from being reused.
 fn change_learner(n: Node&, id: i64, add: bool) -> i64 {
-    if !valid(n) || id <= n.voters || id > 7 || id == n.id { return 1; }
+    if !valid(n) || id <= n.voters || id > 7 || id == n.id || member(n, id) || id <= limit(group(config_at(n, n.committed), n.voters)) { return 1; }
     let bit = 1 << (id - 1);
     if (n.retired & bit) != 0 || learner(n, id) == add { return 1; }
     if add { n.learners |= bit; }

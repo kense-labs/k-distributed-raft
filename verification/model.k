@@ -60,6 +60,7 @@ fn main() {
     for i in 120 { compact_case(i); }
     for i in 384 { chunk_case(i); }
     for i in 512 { learner_case(i); }
+    for i in 1024 { joint_case(i); }
 }
 fn snapshot_case(i: i64) {
     let idx = 1 + i % 4; let commit = i / 4 % 3; let applied = if i / 12 % 2 == 0 { 0 } else { commit };
@@ -185,4 +186,51 @@ fn learner_case(i: i64) {
         safe = safe && distributed_raft::acknowledge(n, late) == 1 && n.term == 3 && distributed_raft::change_learner(n, id, true) == 1;
     }
     law(1580 + i, want, n.committed == 1, safe && n.role == 2 && n.learners == 0);
+}
+
+fn joint_case(i: i64) {
+    let floor = 3 + i % 4; let up = (i / 4) % 2 == 0; let signals = i / 8;
+    let old = if up { floor } else { floor + 1 }; let target = if up { floor + 1 } else { floor };
+    let required = [2, 3, 3, 4, 4];
+    let small = popcount((signals & ((1 << floor) - 1)) as u64);
+    let large = popcount((signals & ((1 << (floor + 1)) - 1)) as u64);
+    let want = small >= required[floor - 3] && large >= required[floor - 2];
+    var n = distributed_raft::Node { 1, 3, 2, 1, 1, 1, .. };
+    n.base = 1; n.applied = 1; n.log[0] = distributed_raft::Entry { 2, "", old };
+    n.role = 2; n.leader = 1; n.learners = 120;
+    n.matched[floor + 1] = 1;
+    assert(distributed_raft::reconfigure(n, target) == 0);
+    let g = distributed_raft::active(n);
+    var safe = g.old == old && g.target == target && distributed_raft::valid(n);
+    safe = safe && distributed_raft::reconfigure(n, target) == 5 && n.count == 2;
+    var disk = str(""); var recovered = distributed_raft::Node { .. };
+    safe = safe && distributed_raft::encode(n, disk) && distributed_raft::decode(disk, 1, 3, recovered);
+    let restored = distributed_raft::active(recovered);
+    safe = safe && restored.old == old && restored.target == target && recovered.role == 0;
+    for j in 7 {
+        let yes = (signals & (1 << j)) != 0;
+        recovered.votes[j + 1] = yes;
+        recovered.matched[j + 1] = if yes { 2 } else { 1 };
+    }
+    safe = safe && distributed_raft::quorum(recovered, 0) == want;
+    let ok = distributed_raft::quorum(recovered, 2);
+    if (signals & 1) != 0 {
+        var req = distributed_raft::Request { .. };
+        assert(distributed_raft::campaign(recovered, req) == 0);
+        for j in floor {
+            let id = j + 2;
+            let yes = (signals & (1 << (id - 1))) != 0;
+            let ballot = distributed_raft::Reply { id, 3, yes, 0 };
+            if recovered.role == 1 { assert(distributed_raft::tally(recovered, ballot) == 0); }
+            let ack = distributed_raft::Reply { id, 2, true, if yes { 2 } else { 1 } };
+            assert(distributed_raft::acknowledge(n, ack) == 0);
+        }
+        safe = safe && (recovered.role == 2) == want && (n.committed == 2) == want;
+        if want {
+            safe = safe && distributed_raft::reconfigure(n, target) == 0 && n.count == 3;
+            let final = distributed_raft::active(n);
+            safe = safe && final.old == target && final.target == target;
+        }
+    }
+    law(2092 + i, want, ok, safe);
 }

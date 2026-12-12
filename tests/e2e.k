@@ -25,6 +25,7 @@ fn replay(path: const u8[:], n: distributed_raft::Node&) {
     assert(distributed_raft::take(fresh, e) == 7 && fresh.applied == 2);
 }
 fn main() {
+    resize();
     learner_replay();
     chunks();
     snapshot_replay();
@@ -183,4 +184,61 @@ fn learner_replay() {
     assert(distributed_raft::record_learner(x, a, 7, true) == 1);
     assert(distributed_raft::record_reply(x, a, ack, false) == 1);
     print("K0788 learner snapshot, suffix, quorum exclusion, restart and retirement OK");
+}
+
+fn resize() {
+    var dir = str(""); assert(temp_dir(dir)); let prefix = str(dir, "/resize-", random_seed());
+    let x = str(prefix, "-1"); let y = str(prefix, "-2"); let z = str(prefix, "-3"); let w = str(prefix, "-4");
+    defer { delete_file(x); delete_file(y); delete_file(z); delete_file(w); }
+    var a = distributed_raft::Node { 1, 3, .. }; var b = distributed_raft::Node { 2, 3, .. };
+    var c = distributed_raft::Node { 3, 3, .. }; var d = distributed_raft::Node { .. };
+    assert(distributed_raft::new_learner(4, 3, d));
+    elect(x, a, y, b);
+    append(x, a, "start"); send(x, a, y, b, 0);
+    assert(distributed_raft::record_learner(x, a, 4, true) == 0);
+    assert(distributed_raft::record_config(x, a, 4) == 5);
+    send(x, a, w, d, 0);
+    assert(distributed_raft::record_config("", a, 4) == 8 && a.count == 1);
+    assert(distributed_raft::record_config(x, a, 4) == 0);
+    send(x, a, y, b, 0); assert(a.committed == 1 && distributed_raft::record_config(x, a, 4) == 5);
+    var rollback = b; var ack = distributed_raft::Reply { .. };
+    let replace = distributed_raft::Request { 3, 2, 1, 1, 1, distributed_raft::Entry { 2, "replace" } };
+    assert(distributed_raft::apply_entry(rollback, replace, ack) == 0 && !distributed_raft::member(rollback, 4));
+    send(x, a, w, d, 0); assert(a.committed == 2 && distributed_raft::member(d, 4));
+    send(x, a, y, b, 0); send(x, a, w, d, 0);
+    assert(distributed_raft::restore(x, 1, 3, a) && distributed_raft::active(a).target == 4);
+    var req = distributed_raft::Request { .. };
+    assert(distributed_raft::record_tick(x, a, 1, req) == 0);
+    assert(distributed_raft::receive(y, b, req, true, ack) == 0);
+    assert(distributed_raft::record_reply(x, a, ack, true) == 0 && a.role == 1);
+    assert(distributed_raft::receive(w, d, req, true, ack) == 0);
+    assert(distributed_raft::record_reply(x, a, ack, true) == 0 && a.role == 2);
+    append(x, a, "resume"); send(x, a, y, b, 0); send(x, a, w, d, 0);
+    assert(distributed_raft::record_config(x, a, 4) == 0);
+    send(x, a, y, b, 0); assert(a.committed == 3);
+    send(x, a, w, d, 0); assert(a.committed == 4 && distributed_raft::active(a).old == 4);
+    var e = distributed_raft::Entry { .. };
+    for j in 4 {
+        assert(distributed_raft::take(a, e) == 0);
+        if j == 1 || j == 3 { assert(e.config != 0 && e.data.len == 0); }
+    }
+    assert(distributed_raft::checkpoint(x, a, 4, "start-resume") == 0);
+    var packet = str(""); var frame = str(""); var transfer = distributed_raft::Transfer { .. };
+    assert(distributed_raft::snapshot_packet(x, a, packet) == 0);
+    assert(distributed_raft::make_chunk(packet, 0, 100, frame) == 0 && distributed_raft::accept_chunk(transfer, frame) == 0);
+    assert(distributed_raft::finish_transfer(z, c, transfer, ack) == 0);
+    assert(distributed_raft::restore(z, 3, 3, c) && distributed_raft::active(c).old == 4 && c.base == 4);
+    assert(distributed_raft::record_reply(x, a, ack, false) == 0);
+    assert(distributed_raft::record_config(x, a, 3) == 0);
+    send(x, a, y, b, 0); assert(a.committed == 4);
+    send(x, a, w, d, 0); assert(a.committed == 5);
+    assert(distributed_raft::record_config(x, a, 3) == 0);
+    assert(distributed_raft::record_learner(x, a, 4, false) == 1);
+    send(x, a, w, d, 0); assert(a.committed == 5 && distributed_raft::learner(d, 4));
+    send(x, a, y, b, 0); assert(a.committed == 6);
+    send(x, a, w, d, 0);
+    assert(distributed_raft::restore(w, 4, 3, d) && d.committed == 6 && distributed_raft::campaign(d, req) == 5);
+    assert(distributed_raft::record_learner(x, a, 4, false) == 0);
+    assert(distributed_raft::restore(x, 1, 3, a) && distributed_raft::active(a).old == 3 && a.committed == 6);
+    print("K0788 joint 3->4->3, restart, rollback, snapshot and demotion OK");
 }
