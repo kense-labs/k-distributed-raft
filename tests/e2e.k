@@ -11,7 +11,6 @@ fn elect(path: const u8[:], n: distributed_raft::Node&, other: const u8[:], peer
 fn send(path: const u8[:], n: distributed_raft::Node&, other: const u8[:], peer: distributed_raft::Node&, code: i64) {
     var r = distributed_raft::Request { .. }; var reply = distributed_raft::Reply { .. };
     assert(distributed_raft::prepare(n, peer.id, r) == 0);
-    print("send ", n.id, "->", peer.id, " prev=", r.prev, " expected=", code, " peer-term=", peer.term); flush_stdout();
     assert(distributed_raft::receive(other, peer, r, false, reply) == code);
     assert(distributed_raft::record_reply(path, n, reply, false) == code);
 }
@@ -26,6 +25,7 @@ fn replay(path: const u8[:], n: distributed_raft::Node&) {
     assert(distributed_raft::take(fresh, e) == 7 && fresh.applied == 2);
 }
 fn main() {
+    snapshot_replay();
     var dir = str(""); assert(temp_dir(dir)); let prefix = str(dir, "/raft-", random_seed());
     let x = str(prefix, "-1"); let y = str(prefix, "-2"); let z = str(prefix, "-3");
     defer { delete_file(x); delete_file(y); delete_file(z); }
@@ -49,7 +49,7 @@ fn main() {
     for j in 2 { assert(distributed_raft::receive(x, a, heartbeat, false, reply) == 0 && a.count == 2 && a.committed == 2); }
     var conflict = distributed_raft::Request { 2, 2, 1, 1, 2, distributed_raft::Entry { 1, "lost" } };
     assert(distributed_raft::receive(x, a, conflict, false, reply) == 9 && !reply.ok && a.log[2].data[..] == "replacement");
-    var bad = heartbeat; bad.prev = 65;
+    var bad = heartbeat; bad.prev = -1;
     assert(distributed_raft::apply_entry(a, bad, reply) == 1 && distributed_raft::raft_diagnostic(1) == "invalid input");
     var isolated = distributed_raft::Node { 3, 3, .. }; reply = distributed_raft::Reply { 7, 8, false, 0 };
     assert(distributed_raft::receive("", isolated, vote, true, reply) == 1);
@@ -60,4 +60,48 @@ fn main() {
     assert(!distributed_raft::publish(x, a, a));
     print("K0788 election, partition, repair, restart and replay OK");
     print("E2E OK");
+}
+
+fn snapshot_replay() {
+    var dir = str(""); assert(temp_dir(dir)); let prefix = str(dir, "/raft-snapshot-", random_seed());
+    let x = str(prefix, "-1"); let y = str(prefix, "-2"); let z = str(prefix, "-3");
+    defer { delete_file(x); delete_file(y); delete_file(z); }
+    var a = distributed_raft::Node { 1, 3, .. }; var b = distributed_raft::Node { 2, 3, .. }; var c = distributed_raft::Node { 3, 3, .. };
+    elect(x, a, y, b);
+    var state = str(""); var e = distributed_raft::Entry { .. };
+    var first = str(""); var packet = str(""); var ack = distributed_raft::Reply { .. };
+    for i in 130 {
+        var data = str(""); data.push(i as u8);
+        append(x, a, data); send(x, a, y, b, 0);
+        assert(a.committed == i + 1 && distributed_raft::take(a, e) == 0 && e.data[..] == data[..]); state.append(data);
+        if i == 63 || i == 127 {
+            send(x, a, y, b, 0);
+            assert(distributed_raft::record_proposal(x, a, "full") == 6 && a.count == i + 1);
+            assert(distributed_raft::checkpoint(x, a, i, state) == 1);
+            assert(distributed_raft::checkpoint("", a, i + 1, state) == 8 && a.base == i - 63);
+            assert(distributed_raft::checkpoint(x, a, i + 1, state) == 0);
+            assert(a.count == a.base && a.base == i + 1 && a.image[..] == state[..]);
+            assert(distributed_raft::snapshot(a, packet) == 0);
+            if i == 63 { first.append(packet); }
+            assert(distributed_raft::receive_snapshot(y, b, packet, ack) == 0 && ack.ok && b.base == i + 1);
+            assert(distributed_raft::restore(y, 2, 3, b) && b.applied == b.base && b.image[..] == state[..]);
+        }
+    }
+    var r = distributed_raft::Request { .. };
+    assert(distributed_raft::prepare(a, 3, r) == 10);
+    var damaged = str(packet); damaged[30] = damaged[30] ^ 1;
+    assert(distributed_raft::receive_snapshot(z, c, damaged, ack) == 1 && c.base == 0 && !file_exists(z));
+    assert(distributed_raft::receive_snapshot("", c, packet, ack) == 8 && c.base == 0);
+    for j in 2 { assert(distributed_raft::receive_snapshot(z, c, packet, ack) == 0 && ack.ok && ack.index == 128); }
+    assert(distributed_raft::record_reply(x, a, ack, false) == 0 && a.next[3] == 129);
+    assert(distributed_raft::receive_snapshot(z, c, first, ack) == 10 && !ack.ok && c.base == 128);
+    send(x, a, z, c, 0); send(x, a, z, c, 0); send(x, a, y, b, 0);
+    for id in 1..4 {
+        let path = if id == 1 { x[..] } else if id == 2 { y[..] } else { z[..] };
+        var fresh = distributed_raft::Node { .. };
+        assert(distributed_raft::restore(path, id, 3, fresh) && fresh.base == 128 && fresh.applied == 128 && fresh.committed == 130);
+        var result = str(fresh.image); for j in 2 { assert(distributed_raft::take(fresh, e) == 0); result.append(e.data); }
+        assert(result == state && distributed_raft::take(fresh, e) == 7);
+    }
+    print("K0788 checkpoint 64/128, lagging replica installed snapshot and recovered 130 entries");
 }

@@ -56,4 +56,50 @@ fn main() {
         let final_vote = if win { candidate } else if advanced { 0 } else { prev };
         law(num, win, code == 0, a.ok == win && s.term == (if advanced { 3 } else { 2 }) && s.voted == final_vote && s.committed == 0); num += 1;
     } } } }
+    for i in 432 { snapshot_case(i); }
+    for i in 120 { compact_case(i); }
+}
+fn snapshot_case(i: i64) {
+    let idx = 1 + i % 4; let commit = i / 4 % 3; let applied = if i / 12 % 2 == 0 { 0 } else { commit };
+    let term = 1 + i / 24 % 3; let last = if i / 72 % 2 == 0 { 1 } else { term };
+    let mode = i / 144;
+    var source = distributed_raft::Node { 1, 3, term, 1, idx, idx, .. };
+    source.base = idx; source.applied = idx; source.role = 2; source.leader = 1; source.image = "s\0"; source.log[0].term = last;
+    var msg = str(""); assert(distributed_raft::snapshot(source, msg) == 0);
+    if mode == 1 { msg[30] = 1; }
+    if mode == 2 { msg.pop(); }
+    var follower = distributed_raft::Node { 2, 3, 2, 2, 3, commit, .. }; follower.applied = applied;
+    for j in 3 { follower.log[j + 1] = distributed_raft::Entry { 1, str(j) }; }
+    var ack = distributed_raft::Reply { .. };
+    let rc = distributed_raft::install(follower, msg, ack);
+    let accepted = mode == 0 && term >= 2 && (last == 1 || idx > commit);
+    let changed = accepted && idx > applied;
+    let expected = if changed { idx } else { 0 };
+    let length = if changed && (last != 1 || idx > 3) { idx } else { 3 };
+    let highest = if changed && idx > commit { idx } else { commit };
+    var safe = follower.base == expected && follower.count == length && follower.committed == highest && follower.applied == (if changed { idx } else { applied });
+    safe = safe && follower.image[..] == (if changed { "s\0" } else { "" }) && follower.log[0].term == (if changed { last } else { 0 });
+    safe = safe && follower.term == (if mode == 0 && term == 3 { 3 } else { 2 }) && ack.ok == accepted;
+    if accepted { safe = safe && ack.index == idx && ack.sender == 2 && ack.term == term; }
+    for j in (length - expected) {
+        if follower.log[j + 1].term != 1 || follower.log[j + 1].data[..] != str(j + expected)[..] { safe = false; }
+    }
+    law(644 + i, accepted, rc == 0, safe);
+}
+fn compact_case(i: i64) {
+    let applied = i % 4; let pos = i / 4 % 5; let base = (i / 20 % 3) * 100;
+    var n = distributed_raft::Node { 2, 3, 3, 1, base + 3, base + 3, .. };
+    n.base = base; n.applied = base + applied;
+    if base > 0 { n.log[0].term = 1; n.image = "old"; }
+    for j in 3 { n.log[j + 1] = distributed_raft::Entry { j + 1, str(j) }; }
+    var image = str("snapshot"); if i >= 60 { for j in 16377 { image.push(0); } }
+    let valid = pos == applied && pos != 0 && i < 60;
+    let rc = distributed_raft::compact(n, base + pos, image);
+    let offset = if valid { pos } else { 0 };
+    var safe = n.base == base + offset && n.applied == base + applied && n.count == base + 3 && n.committed == n.count;
+    safe = safe && n.image[..] == (if valid { "snapshot" } else if base == 0 { "" } else { "old" });
+    for j in (3 - offset) {
+        if n.log[j + 1].term != j + offset + 1 || n.log[j + 1].data[..] != str(offset + j)[..] { safe = false; }
+    }
+    law(1076 + i, valid, rc == 0, safe);
 }

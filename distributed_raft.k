@@ -3,13 +3,14 @@ import std;
 import os;
 import .internal.ballot_crc;
 
-// Stable membership, consecutive IDs 1..voters. Slot zero is the log origin.
+// Stable membership, consecutive IDs 1..voters. Slot zero holds the snapshot boundary term. All protocol indices are absolute.
 struct Entry { term: i64 = 0, data: u8[..256] = "" }
 struct Node {
     id:    i64     = 0, voters: i64 = 0, term: i64 = 0, voted: i64 = 0,
     count: i64     = 0, committed: i64 = 0, log: Entry[65] = [default<Entry>(); 65],
     role:  i64     = 0, leader: i64 = 0, elapsed: i64 = 0, applied: i64 = 0,
     votes: bool[8] = [false; 8], matched: i64[8] = [0; 8], next: i64[8] = [0; 8],
+    base:  i64     = 0, image: u8[..16384] = "",
 }
 struct Request { sender: i64 = 0, term: i64 = 0, prev: i64 = 0, prev_term: i64 = 0, commit: i64 = 0, entry: Entry = Entry { .. } }
 struct Reply { sender: i64 = 0, term: i64 = 0, ok: bool = false, index: i64 = 0 }
@@ -18,13 +19,13 @@ fn raft_diagnostic(code: i64) -> const u8[:] {
     if code == 2 { return "stale term"; } if code == 3 { return "vote refused"; }
     if code == 4 { return "log mismatch"; } if code == 5 { return "not active in this role"; }
     if code == 6 { return "log full"; } if code == 7 { return "nothing committed to apply"; }
-    if code == 8 { return "storage failed"; } return "inconsistent entry";
+    if code == 8 { return "storage failed"; } if code == 10 { return "snapshot required"; } return "inconsistent entry";
 }
 fn member(n: const Node&, id: i64) -> bool { return n.voters >= 3 && n.voters <= 7 && id >= 1 && id <= n.voters; }
 fn valid(n: const Node&) -> bool {
-    if !member(n, n.id) || n.term < 0 || n.count < 0 || n.count > 64 || n.committed < 0 || n.committed > n.count || n.applied < 0 || n.applied > n.committed { return false; }
-    if n.voted < 0 || n.voted > n.voters || (n.term == 0 && n.voted != 0) || n.log[0].term != 0 || n.role < 0 || n.role > 2 { return false; }
-    for j in n.count {
+    if !member(n, n.id) || n.term < 0 || n.base < 0 || n.count < n.base || n.count > 9223372036854775806 || n.count - n.base > 64 || n.committed < n.base || n.committed > n.count || n.applied < n.base || n.applied > n.committed { return false; }
+    if n.voted < 0 || n.voted > n.voters || (n.term == 0 && n.voted != 0) || n.log[0].term < 0 || n.log[0].term > n.term || ((n.base == 0) != (n.log[0].term == 0)) || (n.base == 0 && n.image.len != 0) || n.role < 0 || n.role > 2 { return false; }
+    for j in (n.count - n.base) {
         let t = n.log[j + 1].term; if t < 1 || t > n.term || t < n.log[j].term { return false; }
     }
     return true;
@@ -38,7 +39,7 @@ fn campaign(n: Node&, req: Request&) -> i64 {
     if !valid(n) || n.term == 9223372036854775807 { return 1; }
     if n.role == 2 { return 5; }
     follow(n, n.term + 1); n.role = 1; n.elapsed = 0; n.voted = n.id; n.votes[n.id] = true;
-    req = Request { n.id, n.term, n.count, n.log[n.count].term, .. }; return 0;
+    req = Request { n.id, n.term, n.count, n.log[n.count - n.base].term, .. }; return 0;
 }
 // Caller supplies a randomized election timeout in logical ticks.
 fn tick(n: Node&, timeout: i64, req: Request&) -> i64 {
@@ -48,14 +49,14 @@ fn tick(n: Node&, timeout: i64, req: Request&) -> i64 {
     n.elapsed += 1; return 0;
 }
 fn request_valid(n: const Node&, r: const Request&) -> bool {
-    return valid(n) && peer(n, r.sender) && r.term > 0 && r.prev >= 0 && r.prev <= 64 && r.prev_term >= 0 && r.prev_term <= r.term && ((r.prev == 0) == (r.prev_term == 0));
+    return valid(n) && peer(n, r.sender) && r.term > 0 && r.prev >= 0 && r.prev <= 9223372036854775806 && r.prev_term >= 0 && r.prev_term <= r.term && ((r.prev == 0) == (r.prev_term == 0));
 }
 fn vote(n: Node&, r: const Request&, reply: Reply&) -> i64 {
     if !request_valid(n, r) { return 1; }
     if r.term > n.term { follow(n, r.term); }
     reply = Reply { n.id, n.term, false, 0 };
     if r.term < n.term { return 2; }
-    let last = n.log[n.count].term;
+    let last = n.log[n.count - n.base].term;
     if (n.voted != 0 && n.voted != r.sender) || r.prev_term < last || (r.prev_term == last && r.prev < n.count) { return 3; }
     n.voted = r.sender; n.elapsed = 0; reply.ok = true; return 0;
 }
@@ -75,36 +76,38 @@ fn tally(n: Node&, r: const Reply&) -> i64 {
 fn propose(n: Node&, data: const u8[:]) -> i64 {
     if !valid(n) || data.len > 256 { return 1; }
     if n.role != 2 || n.leader != n.id || n.term == 0 { return 5; }
-    if n.count == 64 { return 6; }
-    n.count += 1; n.log[n.count] = Entry { n.term, data }; n.matched[n.id] = n.count; return 0;
+    if n.count - n.base == 64 || n.count == 9223372036854775806 { return 6; }
+    n.count += 1; n.log[n.count - n.base] = Entry { n.term, data }; n.matched[n.id] = n.count; return 0;
 }
 fn prepare(n: const Node&, target: i64, r: Request&) -> i64 {
     if !valid(n) || !peer(n, target) { return 1; }
     if n.role != 2 { return 5; }
-    let p = n.next[target] - 1; if p < 0 || p > n.count { return 1; }
-    r = Request { n.id, n.term, p, n.log[p].term, n.committed, .. };
-    if p < n.count { r.entry = n.log[p + 1]; } return 0;
+    if n.next[target] < 1 || n.next[target] > n.count + 1 { return 1; }
+    let p = n.next[target] - 1; if p < n.base { return 10; }
+    r = Request { n.id, n.term, p, n.log[p - n.base].term, n.committed, .. };
+    if p < n.count { r.entry = n.log[p + 1 - n.base]; } return 0;
 }
 // Empty entry term denotes a heartbeat, which only confirms the matching prefix.
 fn apply_entry(n: Node&, r: const Request&, reply: Reply&) -> i64 {
-    if !request_valid(n, r) || r.commit < 0 || r.commit > 64 || r.entry.term < 0 || r.entry.term > r.term { return 1; }
+    if !request_valid(n, r) || r.commit < 0 || r.commit > 9223372036854775806 || r.entry.term < 0 || r.entry.term > r.term { return 1; }
     if r.entry.term == 0 { if r.entry.data.len != 0 { return 1; } }
-    else if r.prev == 64 || r.entry.term < r.prev_term { return 1; }
+    else if r.prev == 9223372036854775806 || r.entry.term < r.prev_term { return 1; }
     if r.term > n.term { follow(n, r.term); }
     reply = Reply { n.id, n.term, false, r.prev };
     if r.term < n.term { return 2; }
     if n.role == 2 || (n.leader != 0 && n.leader != r.sender) { return 9; }
     follow(n, r.term); n.leader = r.sender; n.elapsed = 0;
-    if r.prev > n.count || n.log[r.prev].term != r.prev_term { return 4; }
+    if r.prev < n.base { return 10; }
+    if r.prev > n.count || n.log[r.prev - n.base].term != r.prev_term { return 4; }
     var confirmed = r.prev;
     if r.entry.term != 0 {
-        confirmed += 1;
-        if confirmed <= n.count && n.log[confirmed].term == r.entry.term {
-            if n.log[confirmed].data[..] != r.entry.data[..] { return 9; }
+        confirmed += 1; if confirmed - n.base > 64 { return 6; }
+        if confirmed <= n.count && n.log[confirmed - n.base].term == r.entry.term {
+            if n.log[confirmed - n.base].data[..] != r.entry.data[..] { return 9; }
         } else {
             if confirmed <= n.committed { return 9; }
-            for j in confirmed..n.count { n.log[j + 1] = Entry { .. }; }
-            n.count = confirmed; n.log[confirmed] = r.entry;
+            for j in confirmed..n.count { n.log[j + 1 - n.base] = Entry { .. }; }
+            n.count = confirmed; n.log[confirmed - n.base] = r.entry;
         }
     }
     let upto = if r.commit < confirmed { r.commit } else { confirmed };
@@ -112,7 +115,7 @@ fn apply_entry(n: Node&, r: const Request&, reply: Reply&) -> i64 {
     reply.ok = true; reply.index = confirmed; return 0;
 }
 fn acknowledge(n: Node&, r: const Reply&) -> i64 {
-    if !valid(n) || !peer(n, r.sender) || r.term < 1 || r.index < 0 || r.index > 64 { return 1; }
+    if !valid(n) || !peer(n, r.sender) || r.term < 1 || r.index < 0 || r.index > 9223372036854775806 { return 1; }
     if r.term > n.term { follow(n, r.term); return 5; }
     if r.term < n.term { return 2; }
     if n.role != 2 { return 5; }
@@ -125,7 +128,7 @@ fn acknowledge(n: Node&, r: const Reply&) -> i64 {
     if r.index > n.matched[id] { n.matched[id] = r.index; n.next[id] = r.index + 1; }
     for j in (n.count - n.committed) {
         let pos = n.count - j;
-        if n.log[pos].term != n.term { continue; }
+        if n.log[pos - n.base].term != n.term { continue; }
         var votes = 0; for k in n.voters { if n.matched[k + 1] >= pos { votes += 1; } }
         if votes * 2 > n.voters { n.committed = pos; break; }
     }
@@ -134,7 +137,7 @@ fn acknowledge(n: Node&, r: const Reply&) -> i64 {
 fn take(n: Node&, out: Entry&) -> i64 {
     if !valid(n) { return 1; }
     if n.applied == n.committed { return 7; }
-    n.applied += 1; out = n.log[n.applied]; return 0;
+    n.applied += 1; out = n.log[n.applied - n.base]; return 0;
 }
 
 fn put64(buf: u8[>..]&, v: i64) {
@@ -146,9 +149,12 @@ fn get64(data: const u8[:], pos: i64) -> i64 {
 }
 fn encode(n: const Node&, out: u8[>..]&) -> bool {
     if !valid(n) { return false; }
-    var b = str("KRF1"); b.push(n.id as u8); b.push(n.voters as u8); put64(b, n.term);
-    b.push(n.voted as u8); b.push(n.committed as u8); b.push(n.count as u8);
-    for i in n.count {
+    var b = str(if n.base == 0 { "KRF1" } else { "KRF2" }); b.push(n.id as u8); b.push(n.voters as u8); put64(b, n.term);
+    b.push(n.voted as u8); b.push((n.committed - n.base) as u8); b.push((n.count - n.base) as u8);
+    if n.base != 0 {
+        put64(b, n.base); put64(b, n.log[0].term); put64(b, n.image.len); b.append(n.image);
+    }
+    for i in (n.count - n.base) {
         let e = n.log[i + 1]; put64(b, e.term); b.push((e.data.len / 256) as u8); b.push((e.data.len % 256) as u8); b.append(e.data);
     }
     let check = ballot_crc::checksum(b);
@@ -157,13 +163,19 @@ fn encode(n: const Node&, out: u8[>..]&) -> bool {
 }
 // Applications rebuild from the committed prefix on restart.
 fn decode(data: const u8[:], id: i64, voters: i64, n: Node&) -> bool {
-    if data.len < 21 || data.len > 17045 || data[..4] != "KRF1" || data[4] != id || data[5] != voters || data[16] > 64 { return false; }
+    if data.len < 21 || data.len > 33453 || (data[..4] != "KRF1" && data[..4] != "KRF2") || data[4] != id || data[5] != voters || data[16] > 64 { return false; }
     let end = data.len - 4; var crc: u32 = 0;
     for j in 4 { crc |= (data[end + j] as u32) << (8 * j); }
     if !ballot_crc::verify(data[..end], crc) { return false; }
     var state = Node { id, voters, get64(data, 6), data[14], data[16], data[15], .. };
     var p = 17;
-    for i in state.count {
+    if data[..4] == "KRF2" {
+        let base = get64(data, p); let term = get64(data, p + 8); let len = get64(data, p + 16);
+        if base < 1 || term < 1 || len < 0 || len > 16384 || p + 24 + len > end || state.committed > state.count || base > 9223372036854775806 - state.count { return false; }
+        p += 24; state.image = data[p..p + len]; p += len;
+        state.log[0].term = term; state.base = base; state.count += base; state.committed += base; state.applied = base;
+    }
+    for i in (state.count - state.base) {
         if p + 10 > end { return false; }
         let t = get64(data, p); let size = (data[p + 8] as i64) * 256 + data[p + 9]; p += 10;
         if size > 256 || p + size > end { return false; }
@@ -173,15 +185,20 @@ fn decode(data: const u8[:], id: i64, voters: i64, n: Node&) -> bool {
     n = state; return true;
 }
 fn restore(path: const u8[:], id: i64, voters: i64, out: Node&) -> bool {
-    if path.len == 0 || contains(path, 0) || stat_kind(path, false) != 1 || stat_size(path, false) > 17045 { return false; }
+    if path.len == 0 || contains(path, 0) || stat_kind(path, false) != 1 || stat_size(path, false) > 33453 { return false; }
     var data = str(""); return read_file(path, data) && decode(data, id, voters, out);
 }
 // Exactly one writer owns each private path. Persist before exposing a reply.
 fn publish(path: const u8[:], n: Node&, staged: const Node&) -> bool {
     if path.len == 0 || contains(path, 0) || !valid(n) || !valid(staged) || n.id != staged.id || n.voters != staged.voters { return false; }
     if staged.term < n.term || staged.committed < n.committed || (staged.term == n.term && n.voted != 0 && n.voted != staged.voted) { return false; }
-    for i in n.committed {
-        if n.log[i + 1].term != staged.log[i + 1].term || n.log[i + 1].data[..] != staged.log[i + 1].data[..] { return false; }
+    if staged.base < n.base || (staged.base == n.base && staged.image[..] != n.image[..]) { return false; }
+    if staged.base <= n.committed {
+        let delta = staged.base - n.base;
+        if n.log[delta].term != staged.log[0].term { return false; }
+        for i in (n.committed - staged.base) {
+            if n.log[delta + i + 1].term != staged.log[i + 1].term || n.log[delta + i + 1].data[..] != staged.log[i + 1].data[..] { return false; }
+        }
     }
     var old = str(""); var data = str("");
     if !encode(n, old) || !encode(staged, data) { return false; }
@@ -217,4 +234,60 @@ fn record_proposal(path: const u8[:], n: Node&, data: const u8[:]) -> i64 {
     var staged = n; let rc = propose(staged, data);
     if rc != 0 { return rc; }
     return if publish(path, n, staged) { 0 } else { 8 };
+}
+
+// Caller supplies the application image at exactly the last applied index.
+fn trim_prefix(n: Node&, boundary: i64, term: i64, image: const u8[:], keep: bool) {
+    let suffix = if keep { n.count - boundary } else { 0 };
+    let shift = boundary - n.base;
+    for j in suffix { n.log[j + 1] = n.log[shift + j + 1]; }
+    for j in suffix..64 { n.log[j + 1] = Entry { .. }; }
+    n.log[0] = Entry { term, "" }; n.base = boundary; n.count = boundary + suffix;
+    n.applied = boundary; if n.committed < boundary { n.committed = boundary; }
+    n.image = image;
+}
+fn compact(n: Node&, index: i64, image: const u8[:]) -> i64 {
+    if !valid(n) || index <= n.base || index != n.applied || image.len > 16384 { return 1; }
+    let term = n.log[index - n.base].term;
+    trim_prefix(n, index, term, image, true); return 0;
+}
+fn checkpoint(path: const u8[:], n: Node&, index: i64, image: const u8[:]) -> i64 {
+    var staged = n; let rc = compact(staged, index, image);
+    if rc != 0 { return rc; }
+    return if publish(path, n, staged) { 0 } else { 8 };
+}
+fn snapshot(n: const Node&, out: u8[>..]&) -> i64 {
+    if !valid(n) || n.base == 0 { return 1; }
+    if n.role != 2 { return 5; }
+    var b = str("KRS1"); b.push(n.id as u8); b.push(n.voters as u8);
+    put64(b, n.term); put64(b, n.base); put64(b, n.log[0].term); b.append(n.image);
+    let crc = ballot_crc::checksum(b);
+    for j in 4 { b.push(((crc >> (8 * j)) & 255) as u8); }
+    out.clear(); out.append(b); return 0;
+}
+fn install(n: Node&, msg: const u8[:], reply: Reply&) -> i64 {
+    if !valid(n) || msg.len < 34 || msg.len > 16418 || msg[..4] != "KRS1" || !peer(n, msg[4]) || msg[5] != n.voters { return 1; }
+    let end = msg.len - 4; var crc: u32 = 0;
+    for j in 4 { crc |= (msg[end + j] as u32) << (8 * j); }
+    if !ballot_crc::verify(msg[..end], crc) { return 1; }
+    let sender = msg[4] as i64; let term = get64(msg, 6); let idx = get64(msg, 14); let last = get64(msg, 22);
+    if term < 1 || idx < 1 || idx > 9223372036854775806 || last < 1 || last > term { return 1; }
+    reply = Reply { n.id, n.term, false, idx };
+    if term < n.term { return 2; }
+    if term == n.term && (n.role == 2 || (n.leader != 0 && n.leader != sender)) { return 9; }
+    follow(n, term); n.leader = sender; n.elapsed = 0; reply.term = term;
+    if idx < n.base { return 10; }
+    let keep = idx <= n.count && n.log[idx - n.base].term == last;
+    if idx <= n.committed && !keep { return 9; }
+    if idx > n.committed && last < n.log[n.committed - n.base].term { return 9; }
+    if idx == n.base && n.image[..] != msg[30..end] { return 9; }
+    if idx > n.applied { trim_prefix(n, idx, last, msg[30..end], keep); }
+    reply.ok = true; return 0;
+}
+fn receive_snapshot(path: const u8[:], n: Node&, msg: const u8[:], reply: Reply&) -> i64 {
+    var staged = n; var pending = Reply { .. };
+    let rc = install(staged, msg, pending);
+    if rc == 1 { return rc; }
+    if !publish(path, n, staged) { return 8; }
+    reply = pending; return rc;
 }
