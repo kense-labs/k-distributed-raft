@@ -61,6 +61,12 @@ fn main() {
     var bytes = str(""); assert(read_file(x, bytes)); bytes[10] = bytes[10] ^ 1;
     assert(write_file_atomic(x, bytes) && !distributed_raft::restore(x, 1, 3, a) && a.committed == 2);
     assert(!distributed_raft::publish(x, a, a));
+    for rc in 11 { assert(distributed_raft::raft_diagnostic(rc).len > 0); }
+    var bad_prev = distributed_raft::Request { 2, 2, 1, 2, 1, distributed_raft::Entry { 1, "x" } };
+    assert(distributed_raft::apply_entry(a, bad_prev, reply) == 1);
+    var conflict2 = distributed_raft::Request { 2, 2, 0, 0, 2, distributed_raft::Entry { 1, "diff" } };
+    assert(distributed_raft::apply_entry(a, conflict2, reply) == 9);
+    assert(!distributed_raft::publish(str(prefix, "-absent"), a, a));
     print("K0788 election, partition, repair, restart and replay OK");
     print("E2E OK");
 }
@@ -117,6 +123,7 @@ fn chunks() {
     elect(x, a, y, b); append(x, a, "set"); send(x, a, y, b, 0);
     var e = distributed_raft::Entry { .. }; assert(distributed_raft::take(a, e) == 0);
     var image = str(""); for i in 98304 { image.push((i % 251) as u8); }
+    assert(distributed_raft::checkpoint("/nonexistent_raft_dir/snap", a, 1, image) == 8);
     assert(distributed_raft::checkpoint(x, a, 1, image) == 0 && a.external == image.len && a.image.len == 0);
     let side = str(x, ".snapshot-1-", a.digest); let other = str(z, ".snapshot-1-", a.digest);
     defer { delete_file(side); delete_file(other); }
@@ -214,6 +221,7 @@ fn resize() {
     assert(distributed_raft::receive(w, d, req, true, ack) == 0);
     assert(distributed_raft::record_reply(x, a, ack, true) == 0 && a.role == 2);
     append(x, a, "resume"); send(x, a, y, b, 0); send(x, a, w, d, 0);
+    assert(distributed_raft::record_config(x, a, 3) == 5);
     assert(distributed_raft::record_config(x, a, 4) == 0);
     send(x, a, y, b, 0); assert(a.committed == 3);
     send(x, a, w, d, 0); assert(a.committed == 4 && distributed_raft::active(a).old == 4);

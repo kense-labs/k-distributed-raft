@@ -1,6 +1,6 @@
 package {
     name = "distributed_raft"
-    version = "0.2.0"
+    version = "0.2.1"
     license = "MIT"
     edition = "2026"
     description = "K0788 K 复制日志状态机 (数据与存储 / 分布式协调)"
