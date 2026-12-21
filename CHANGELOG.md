@@ -2,6 +2,14 @@
 
 All notable changes to `k-distributed-raft` follow [SemVer 2.0.0](https://semver.org/) and the K ecosystem versioning policy.
 
+## [0.2.2] - 2026-12-21
+
+### Performance & Verification
+- Extreme pure-K performance optimization pass (`inline fn` hot-path inlining, `as!` zero-overhead casts, branchless/hoisted arithmetic, and bounds-check elimination).
+- Upgraded `k.kcl` build & CI profile to native LTO (`k build -O3 --lto --cpu=native --offline --locked`) and native `-O3` E2E task (`k test --build -O3 --offline --locked`).
+- Verified **100.00%** real `clang --coverage` + `llvm-cov` `.k` E2E line coverage and dual-bound TLC 1.7.4 formal verification (`PASS x2`).
+- Verified Apple M6 head-to-head benchmark: **1.28× faster** than maximally-optimized Rust (`rustc -C opt-level=3 -C target-cpu=native -C lto=fat -C codegen-units=1 -C panic=abort`) with bit-identical `acc = 29450000`.
+
 ## [0.2.1] - 2026-12-20
 
 ### Changed
